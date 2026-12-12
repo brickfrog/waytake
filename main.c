@@ -2,36 +2,35 @@
 #include <glib/gstdio.h>
 #include <gst/gst.h>
 #include <errno.h>
-#include <signal.h>
-#include <string.h>
-#include "window_capture.h"
+#include "region_picker.h"
+#include "capture.h"
 #include "encoding.h"
 
+#define WAYTAKE_APP_ID "io.github.brickfrog.Waytake"
 #define COUNTDOWN_SECONDS 3
 
 typedef struct {
     GtkWidget *window;
-    GtkWidget *output, *audio, *format, *codec, *quality, *preset;
-    GtkWidget *fps, *crf, *bitrate, *folder, *device, *pixel, *filter, *params;
-    GtkWidget *no_damage, *no_dmabuf, *status, *timer, *rec_dot, *start, *stop, *discard, *live_badge;
+    GtkWidget *audio, *format, *codec, *quality, *preset;
+    GtkWidget *fps, *crf, *bitrate, *folder;
+    GtkWidget *mode_hint, *status, *timer, *rec_dot, *start, *stop, *discard, *live_badge;
     GtkWidget *controls, *pages, *advanced, *capture_buttons[3];
     GtkWidget *preview, *preview_placeholder, *live_target, *live_size, *live_rate, *level, *level_row;
     GtkWidget *last_card, *last_video, *last_name, *last_meta, *countdown, *countdown_label;
-    const gchar *capture_mode;
-    GSubprocess *recording, *preview_process;
-    WindowCapture *window_capture;
+    CaptureMode mode;
+    Capture *capture;
+    GtkWindow *picker;
     gboolean selecting, prepared, counting, discarding, finalizing;
-    gchar *filename, *geometry;
+    gchar *filename;
     gint64 started_us;
-    guint timer_source, preview_source, meter_watch, live_generation, countdown_source, countdown_left;
-    gboolean grim_busy;
+    guint timer_source, preview_source, meter_watch, countdown_source, countdown_left;
     GstElement *meter;
 } Recorder;
 
 static const struct { const gchar *id, *label, *icon; } capture_modes[] = {
-    {"region", "Region", "edit-select-all-symbolic"},
-    {"window", "Window", "focus-windows-symbolic"},
-    {"output", "Display", "video-display-symbolic"},
+    [CAPTURE_REGION] = {"region", "Region", "edit-select-all-symbolic"},
+    [CAPTURE_WINDOW] = {"window", "Window", "focus-windows-symbolic"},
+    [CAPTURE_DISPLAY] = {"output", "Display", "video-display-symbolic"},
 };
 
 static void set_status(Recorder *r, const gchar *message) {
@@ -80,6 +79,8 @@ static void install_style(void) {
         "@keyframes rec-pulse { 0% { opacity: 1; } 50% { opacity: 0.2; } 100% { opacity: 1; } }"
         ".capture-tile { padding: 10px 6px; border-radius: 10px; }"
         ".capture-tile:checked { background: alpha(@theme_selected_bg_color, 0.22); box-shadow: inset 0 0 0 1px @theme_selected_bg_color; color: @theme_fg_color; }"
+        ".region-toolbar { background: #202228; color: white; padding: 10px 12px; margin: 24px; border-radius: 12px; box-shadow: 0 3px 12px alpha(black, 0.35); }"
+        ".region-toolbar > label { padding: 0 8px; font-weight: 600; font-feature-settings: 'tnum'; }"
         ".preview-frame { background: #111; border-radius: 10px; }"
         ".live-badge { background: #e5484d; color: white; font-size: 0.75em; font-weight: 800; border-radius: 6px; padding: 2px 7px; margin: 10px; }"
         ".preview-placeholder { color: alpha(white, 0.6); }"
@@ -94,65 +95,31 @@ static void install_style(void) {
     g_object_unref(provider);
 }
 
-static gchar *run_and_read(const gchar *const argv[]) {
-    gchar *stdout_text = NULL, *stderr_text = NULL;
-    GError *error = NULL;
-    gint status = 0;
-    if (!g_spawn_sync(NULL, (gchar **)argv, NULL, G_SPAWN_SEARCH_PATH, NULL, NULL,
-                      &stdout_text, &stderr_text, &status, &error)) {
-        g_clear_error(&error);
-        g_clear_pointer(&stdout_text, g_free);
-    }
-    g_free(stderr_text);
-    return stdout_text;
-}
-
-static GtkWidget *output_combo(void) {
-    GtkWidget *widget = gtk_combo_box_text_new();
-    const gchar *argv[] = {"wf-recorder", "-L", NULL};
-    gchar *text = run_and_read(argv);
-    gchar **lines = g_strsplit(text ? text : "", "\n", -1);
-    guint count = 0;
-    for (guint i = 0; lines[i]; i++) {
-        gchar *name = strstr(lines[i], "Name: ");
-        if (!name) continue;
-        name += 6;
-        gchar *description = strstr(name, " Description: ");
-        if (description) {
-            *description = '\0';
-            description += 14;
-        }
-        name = g_strstrip(name);
-        if (*name) {
-            gchar *label = description && *g_strstrip(description)
-                ? g_strdup_printf("%s (%s)", name, description) : g_strdup(name);
-            gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(widget), name, label);
-            g_free(label);
-            count++;
+static void audio_sources_ready(GObject *source, GAsyncResult *result, gpointer data) {
+    GtkComboBoxText *combo = data;
+    const gchar *saved = g_object_get_data(source, "saved-source");
+    g_autofree gchar *text = NULL;
+    if (g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result, &text, NULL, NULL) &&
+        g_subprocess_get_successful(G_SUBPROCESS(source))) {
+        g_auto(GStrv) lines = g_strsplit(text, "\n", -1);
+        for (guint i = 0; lines[i]; i++) {
+            g_auto(GStrv) fields = g_strsplit(lines[i], "\t", 3);
+            if (fields[0] && fields[1] && *fields[1] && g_strcmp0(fields[1], saved))
+                gtk_combo_box_text_append(combo, fields[1], fields[1]);
         }
     }
-    if (!count) gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(widget), "", "No display found");
-    gtk_combo_box_set_active(GTK_COMBO_BOX(widget), 0);
-    g_strfreev(lines);
-    g_free(text);
-    return widget;
+    g_object_unref(combo);
 }
 
-static GtkWidget *audio_combo(void) {
-    const gchar *const initial[][2] = {{"none", "None"}, {"default", "Default source"}};
-    GtkWidget *widget = combo(initial, G_N_ELEMENTS(initial));
-    const gchar *argv[] = {"pactl", "list", "short", "sources", NULL};
-    gchar *text = run_and_read(argv);
-    gchar **lines = g_strsplit(text ? text : "", "\n", -1);
-    for (guint i = 0; lines[i]; i++) {
-        gchar **fields = g_strsplit(lines[i], "\t", 3);
-        if (fields[1] && *fields[1])
-            gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(widget), fields[1], fields[1]);
-        g_strfreev(fields);
-    }
-    g_strfreev(lines);
-    g_free(text);
-    return widget;
+static void load_audio_sources(GtkWidget *widget) {
+    /* Do not block GTK startup waiting for the sound server. */
+    GSubprocess *process = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE,
+                                            NULL, "pactl", "list", "short", "sources", NULL);
+    if (!process) return;
+    const gchar *saved = gtk_combo_box_get_active_id(GTK_COMBO_BOX(widget));
+    g_object_set_data_full(G_OBJECT(process), "saved-source", g_strdup(saved), g_free);
+    g_subprocess_communicate_utf8_async(process, NULL, NULL, audio_sources_ready, g_object_ref(widget));
+    g_object_unref(process);
 }
 
 static const gchar *selected(GtkWidget *widget) {
@@ -161,33 +128,45 @@ static const gchar *selected(GtkWidget *widget) {
 }
 
 static gchar *settings_path(void) {
-    return g_build_filename(g_get_user_config_dir(), "wf-recorder-control", "settings.ini", NULL);
+    return g_build_filename(g_get_user_config_dir(), "waytake", "settings.ini", NULL);
+}
+
+/* Copy once on upgrade. Keep the original for older installations and never
+ * overwrite preferences already written by Waytake. */
+static void migrate_settings(const gchar *path) {
+    if (g_file_test(path, G_FILE_TEST_EXISTS)) return;
+    g_autofree gchar *legacy = g_build_filename(g_get_user_config_dir(),
+                                                "wf-recorder-control", "settings.ini", NULL);
+    if (!g_file_test(legacy, G_FILE_TEST_IS_REGULAR)) return;
+    g_autofree gchar *directory = g_path_get_dirname(path);
+    g_autoptr(GFile) from = g_file_new_for_path(legacy);
+    g_autoptr(GFile) to = g_file_new_for_path(path);
+    g_autoptr(GError) error = NULL;
+    if (g_mkdir_with_parents(directory, 0700) != 0 ||
+        !g_file_copy(from, to, G_FILE_COPY_NONE, NULL, NULL, NULL, &error)) {
+        if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_EXISTS))
+            g_warning("Could not import Waytake settings: %s", error ? error->message : g_strerror(errno));
+    }
 }
 
 static void save_settings(Recorder *r) {
     GKeyFile *key = g_key_file_new();
+    /* Preserve unknown and legacy keys when updating shared preferences. */
+    gchar *path = settings_path();
+    g_key_file_load_from_file(key, path, G_KEY_FILE_KEEP_COMMENTS, NULL);
     const struct { const gchar *name; GtkWidget *widget; } combos[] = {
-        {"output", r->output}, {"audio", r->audio},
+        {"audio", r->audio},
         {"format", r->format}, {"codec", r->codec}, {"quality", r->quality},
         {"preset", r->preset}
     };
-    g_key_file_set_string(key, "recording", "capture", r->capture_mode);
+    g_key_file_set_string(key, "recording", "capture", capture_modes[r->mode].id);
     for (guint i = 0; i < G_N_ELEMENTS(combos); i++)
         g_key_file_set_string(key, "recording", combos[i].name, selected(combos[i].widget));
-    const struct { const gchar *name; GtkWidget *widget; } entries[] = {
-        {"folder", r->folder}, {"device", r->device}, {"pixel", r->pixel},
-        {"filter", r->filter}, {"params", r->params}
-    };
     g_key_file_set_boolean(key, "recording", "countdown", gtk_check_button_get_active(GTK_CHECK_BUTTON(r->countdown)));
-    for (guint i = 0; i < G_N_ELEMENTS(entries); i++)
-        g_key_file_set_string(key, "recording", entries[i].name,
-                              gtk_editable_get_text(GTK_EDITABLE(entries[i].widget)));
+    g_key_file_set_string(key, "recording", "folder", gtk_editable_get_text(GTK_EDITABLE(r->folder)));
     g_key_file_set_integer(key, "recording", "fps", gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->fps)));
     g_key_file_set_integer(key, "recording", "custom_quality", gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->crf)));
     g_key_file_set_integer(key, "recording", "bitrate", gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->bitrate)));
-    g_key_file_set_boolean(key, "recording", "no_damage", gtk_check_button_get_active(GTK_CHECK_BUTTON(r->no_damage)));
-    g_key_file_set_boolean(key, "recording", "no_dmabuf", gtk_check_button_get_active(GTK_CHECK_BUTTON(r->no_dmabuf)));
-    gchar *path = settings_path();
     gchar *directory = g_path_get_dirname(path);
     GError *error = NULL;
     if (g_mkdir_with_parents(directory, 0700) != 0 || !g_key_file_save_to_file(key, path, &error))
@@ -217,52 +196,34 @@ static void set_capture_mode(Recorder *r, const gchar *id) {
 
 static void load_settings(Recorder *r) {
     gchar *path = settings_path();
+    migrate_settings(path);
     GKeyFile *key = g_key_file_new();
     if (!g_key_file_load_from_file(key, path, G_KEY_FILE_NONE, NULL)) goto done;
     gchar *capture = g_key_file_get_string(key, "recording", "capture", NULL);
     if (capture) set_capture_mode(r, capture);
     g_free(capture);
-    restore_combo(key, "output", r->output);
-    restore_combo(key, "audio", r->audio);
+    /* Keep the saved device selected while pactl is still running. */
+    gchar *audio = g_key_file_get_string(key, "recording", "audio", NULL);
+    if (audio && *audio && !gtk_combo_box_set_active_id(GTK_COMBO_BOX(r->audio), audio)) {
+        gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(r->audio), audio, audio);
+        gtk_combo_box_set_active_id(GTK_COMBO_BOX(r->audio), audio);
+    }
+    g_free(audio);
     restore_combo(key, "format", r->format);
     restore_combo(key, "codec", r->codec);
     restore_combo(key, "quality", r->quality);
     restore_combo(key, "preset", r->preset);
-    const struct { const gchar *name; GtkWidget *widget; } entries[] = {
-        {"folder", r->folder}, {"device", r->device}, {"pixel", r->pixel},
-        {"filter", r->filter}, {"params", r->params}
-    };
-    for (guint i = 0; i < G_N_ELEMENTS(entries); i++) {
-        gchar *value = g_key_file_get_string(key, "recording", entries[i].name, NULL);
-        if (value) gtk_editable_set_text(GTK_EDITABLE(entries[i].widget), value);
-        g_free(value);
-    }
+    gchar *folder = g_key_file_get_string(key, "recording", "folder", NULL);
+    if (folder) gtk_editable_set_text(GTK_EDITABLE(r->folder), folder);
+    g_free(folder);
     restore_spin(key, "fps", r->fps);
     restore_spin(key, "custom_quality", r->crf);
     restore_spin(key, "bitrate", r->bitrate);
-    if (g_key_file_has_key(key, "recording", "no_damage", NULL))
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(r->no_damage), g_key_file_get_boolean(key, "recording", "no_damage", NULL));
-    if (g_key_file_has_key(key, "recording", "no_dmabuf", NULL))
-        gtk_check_button_set_active(GTK_CHECK_BUTTON(r->no_dmabuf), g_key_file_get_boolean(key, "recording", "no_dmabuf", NULL));
     if (g_key_file_has_key(key, "recording", "countdown", NULL))
         gtk_check_button_set_active(GTK_CHECK_BUTTON(r->countdown), g_key_file_get_boolean(key, "recording", "countdown", NULL));
 done:
     g_key_file_unref(key);
     g_free(path);
-}
-
-static void add_arg(GPtrArray *args, const gchar *value) {
-    g_ptr_array_add(args, g_strdup(value));
-}
-
-static void add_pair(GPtrArray *args, const gchar *flag, const gchar *value) {
-    add_arg(args, flag);
-    add_arg(args, value);
-}
-
-static void add_pair_owned(GPtrArray *args, const gchar *flag, gchar *value) {
-    add_arg(args, flag);
-    g_ptr_array_add(args, value);
 }
 
 static gchar *format_rate(gdouble bits_per_second) {
@@ -297,71 +258,36 @@ static void show_preview_frame(Recorder *r, GdkTexture *frame) {
     gtk_widget_set_visible(r->preview_placeholder, frame == NULL);
 }
 
-typedef struct {
-    Recorder *r;
-    guint generation;
-} GrimRequest;
+static void target_prepared(Recorder *r);
 
-static void grim_finished(GObject *source, GAsyncResult *result, gpointer data) {
-    GrimRequest *request = data;
-    Recorder *r = request->r;
-    GBytes *image = NULL;
-    g_subprocess_communicate_finish(G_SUBPROCESS(source), result, &image, NULL, NULL);
-    r->grim_busy = FALSE;
-    g_clear_object(&r->preview_process);
-    if (request->generation == r->live_generation && r->preview_source && image &&
-        g_subprocess_get_successful(G_SUBPROCESS(source))) {
-        GdkTexture *frame = gdk_texture_new_from_bytes(image, NULL);
-        if (frame) {
-            show_preview_frame(r, frame);
-            g_object_unref(frame);
-        }
+static void region_picked(const GdkRectangle *area, gpointer data) {
+    Recorder *r = data;
+    /* The picker owns area. Copy it before destroying the window. */
+    gboolean selected = area != NULL;
+    GdkRectangle crop = selected ? *area : (GdkRectangle){0};
+    g_clear_pointer(&r->picker, gtk_window_destroy);
+    if (!selected || !capture_set_region(r->capture, &crop)) {
+        capture_stop(r->capture);
+        return;
     }
-    if (image) g_bytes_unref(image);
-    g_object_unref(source);
-    g_free(request);
-}
-
-static void request_grim_frame(Recorder *r) {
-    if (r->grim_busy) return;
-    GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
-    add_arg(args, "grim");
-    add_pair(args, "-l", "0");
-    if (r->geometry) {
-        gint x = 0, y = 0, width = 0, height = 0;
-        gdouble scale = 0.35;
-        if (sscanf(r->geometry, "%d,%d %dx%d", &x, &y, &width, &height) == 4 && width > 0)
-            scale = MIN(1.0, (gdouble)WINDOW_CAPTURE_PREVIEW_WIDTH / width);
-        add_pair_owned(args, "-s", g_strdup_printf("%.3f", scale));
-        add_pair(args, "-g", r->geometry);
-    } else {
-        add_pair(args, "-s", "0.35");
-        add_pair(args, "-o", selected(r->output));
-    }
-    add_arg(args, "-");
-    g_ptr_array_add(args, NULL);
-    GSubprocess *process = g_subprocess_newv((const gchar *const *)args->pdata,
-        G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL);
-    g_ptr_array_free(args, TRUE);
-    if (!process) return;
-    r->grim_busy = TRUE;
-    r->preview_process = g_object_ref(process);
-    GrimRequest *request = g_new(GrimRequest, 1);
-    request->r = r;
-    request->generation = r->live_generation;
-    g_subprocess_communicate_async(process, NULL, NULL, grim_finished, request);
+    g_autofree gchar *target = g_strdup_printf("Region %d × %d at %d, %d",
+        crop.width, crop.height, crop.x, crop.y);
+    gtk_label_set_text(GTK_LABEL(r->live_target), target);
+    target_prepared(r);
 }
 
 static gboolean update_preview(gpointer data) {
     Recorder *r = data;
-    if (!r->prepared || r->recording) return G_SOURCE_CONTINUE;
-    if (r->window_capture) {
-        GdkTexture *frame = window_capture_preview(r->window_capture);
-        if (frame) {
-            show_preview_frame(r, frame);
-            g_object_unref(frame);
-        }
-    } else request_grim_frame(r);
+    g_autoptr(GdkTexture) frame = capture_preview(r->capture);
+    if (r->mode == CAPTURE_REGION && !r->prepared) gtk_widget_set_opacity(r->window, 1.0);
+    if (!frame) return G_SOURCE_CONTINUE;
+    if (r->mode == CAPTURE_REGION && !r->prepared) {
+        r->preview_source = 0;
+        r->picker = region_picker_new(GTK_WINDOW(r->window), capture_monitor(r->capture),
+                                      frame, region_picked, r);
+        return G_SOURCE_REMOVE;
+    }
+    show_preview_frame(r, frame);
     return G_SOURCE_CONTINUE;
 }
 
@@ -391,9 +317,11 @@ static void start_meter(Recorder *r) {
     gtk_widget_set_visible(r->level_row, enabled);
     gtk_level_bar_set_value(GTK_LEVEL_BAR(r->level), 0);
     if (!enabled) return;
-    r->meter = gst_parse_launch("pulsesrc name=source client-name=\"Screen Recorder meter\" ! "
-                                "level interval=50000000 post-messages=true ! fakesink sync=false", NULL);
-    if (!r->meter) {
+    g_autoptr(GError) error = NULL;
+    r->meter = gst_parse_launch("pulsesrc name=source client-name=\"Waytake meter\" ! "
+                                "level interval=50000000 post-messages=true ! fakesink sync=false", &error);
+    if (error || !r->meter) {
+        g_clear_pointer(&r->meter, gst_object_unref);
         gtk_widget_set_visible(r->level_row, FALSE);
         return;
     }
@@ -410,8 +338,6 @@ static void start_meter(Recorder *r) {
 }
 
 static void stop_preview(Recorder *r) {
-    r->live_generation++;
-    if (r->preview_process) g_subprocess_force_exit(r->preview_process);
     if (r->preview_source) {
         g_source_remove(r->preview_source);
         r->preview_source = 0;
@@ -430,41 +356,40 @@ static void stop_live(Recorder *r) {
         gst_element_set_state(r->meter, GST_STATE_NULL);
         g_clear_pointer(&r->meter, gst_object_unref);
     }
-    g_clear_pointer(&r->geometry, g_free);
-}
-
-static void start_preview(Recorder *r) {
+    g_clear_pointer(&r->picker, gtk_window_destroy);
+    gtk_widget_set_opacity(r->window, 1.0);
     show_preview_frame(r, NULL);
-    gtk_label_set_text(GTK_LABEL(r->live_size), "0 bytes");
-    gtk_label_set_text(GTK_LABEL(r->live_rate), "—");
-    gchar *target = r->window_capture ? g_strdup("Selected window")
-                  : r->geometry ? g_strdup_printf("Region %s", r->geometry)
-                  : g_strdup_printf("Display %s", selected(r->output));
-    gtk_label_set_text(GTK_LABEL(r->live_target), target);
-    g_free(target);
-    gchar *grim = r->window_capture ? NULL : g_find_program_in_path("grim");
-    gtk_widget_set_visible(r->level_row, FALSE);
-    gtk_label_set_text(GTK_LABEL(r->preview_placeholder),
-        r->window_capture || grim ? "Waiting for the first frame…" : "Install grim to preview region and display recordings");
-    if (r->window_capture) r->preview_source = g_timeout_add(66, update_preview, r);
-    else if (grim) {
-        r->preview_source = g_timeout_add(1000, update_preview, r);
-        request_grim_frame(r);
-    }
-    g_free(grim);
 }
 
 static void target_prepared(Recorder *r) {
     r->prepared = TRUE;
-    gtk_stack_set_visible_child_name(GTK_STACK(r->pages), "live");
     gtk_widget_set_sensitive(r->start, TRUE);
     gtk_widget_set_visible(r->start, TRUE);
     gtk_button_set_label(GTK_BUTTON(r->start), "Start recording");
+    set_status(r, "Check the preview, move the controls out of the way, then start recording.");
+    r->preview_source = g_timeout_add(66, update_preview, r);
+    update_preview(r);
+}
+
+static void source_selected(Recorder *r) {
+    gtk_stack_set_visible_child_name(GTK_STACK(r->pages), "live");
     gtk_widget_set_visible(r->stop, TRUE);
     gtk_widget_set_sensitive(r->stop, TRUE);
     gtk_button_set_label(GTK_BUTTON(r->stop), "Cancel");
-    start_preview(r);
-    set_status(r, "Check the preview, move the controls out of the way, then start recording.");
+    show_preview_frame(r, NULL);
+    gtk_label_set_text(GTK_LABEL(r->preview_placeholder), "Waiting for the first frame…");
+    gtk_widget_set_visible(r->level_row, FALSE);
+    gtk_label_set_text(GTK_LABEL(r->live_size), "0 bytes");
+    gtk_label_set_text(GTK_LABEL(r->live_rate), "—");
+    gtk_label_set_text(GTK_LABEL(r->live_target), r->mode == CAPTURE_WINDOW ? "Selected window" : "Selected display");
+    if (r->mode == CAPTURE_REGION) {
+        gtk_widget_set_visible(r->start, FALSE);
+        set_status(r, "Waiting for the display so you can select a region…");
+        /* Leave the controller mapped, but out of the selection snapshot.
+         * Restore it on the first tick even if the stream has not started. */
+        gtk_widget_set_opacity(r->window, 0.0);
+        r->preview_source = g_timeout_add(160, update_preview, r);
+    } else target_prepared(r);
 }
 
 static void recording_state(Recorder *r, gboolean active) {
@@ -542,8 +467,13 @@ static void reveal_saved_file(Recorder *r, gboolean saved) {
 static gboolean finish_discard(Recorder *r) {
     if (!r->discarding) return FALSE;
     r->discarding = FALSE;
-    if (r->filename) g_unlink(r->filename);
     reveal_saved_file(r, FALSE);
+    if (r->filename && g_unlink(r->filename) != 0 && errno != ENOENT) {
+        gchar *message = g_strdup_printf("Could not discard %s: %s", r->filename, g_strerror(errno));
+        set_status(r, message);
+        g_free(message);
+        return TRUE;
+    }
     set_status(r, "Recording discarded");
     return TRUE;
 }
@@ -561,161 +491,31 @@ static gchar *next_filename(const gchar *folder, const gchar *format) {
     return path;
 }
 
-static gboolean append_params(GPtrArray *args, const gchar *input, GError **error) {
-    gchar **params = g_strsplit(input, ";", -1);
-    for (guint i = 0; params[i]; i++) {
-        gchar *param = g_strstrip(params[i]);
-        if (!*param) continue;
-        gchar *equals = strchr(param, '=');
-        if (!equals || equals == param || !equals[1] || strpbrk(param, "\n\r")) {
-            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                                "Extra codec parameters need key=value; key=value");
-            g_strfreev(params);
-            return FALSE;
-        }
-        add_pair(args, "-p", param);
-    }
-    g_strfreev(params);
-    return TRUE;
-}
+static void countdown_state(Recorder *r, gboolean active);
+static void finalizing_state(Recorder *r);
 
-static GPtrArray *build_command(Recorder *r, const gchar *geometry, GError **error) {
-    const gchar *format = selected(r->format);
-    const gchar *codec = selected(r->codec);
-    const gchar *capture = r->capture_mode;
-    const gchar *folder = gtk_editable_get_text(GTK_EDITABLE(r->folder));
-    if (!*folder) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Choose a save folder");
-        return NULL;
-    }
-    if (!encoding_allowed(format, codec)) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT,
-                            "Selected codec is not supported by this format");
-        return NULL;
-    }
-    if (!g_strcmp0(capture, "region") && (!geometry || !*geometry)) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "Select a region first");
-        return NULL;
-    }
-    if (!g_strcmp0(capture, "output") && !*selected(r->output)) {
-        g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_INVALID_ARGUMENT, "No display selected");
-        return NULL;
-    }
-    if (g_mkdir_with_parents(folder, 0755) != 0) {
-        g_set_error(error, G_IO_ERROR, g_io_error_from_errno(errno),
-                    "Cannot create save folder: %s", g_strerror(errno));
-        return NULL;
-    }
-    g_clear_pointer(&r->filename, g_free);
-    r->filename = next_filename(folder, format);
-    GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
-    add_arg(args, "wf-recorder");
-    add_pair(args, "-f", r->filename);
-    if (!g_strcmp0(capture, "region")) add_pair(args, "-g", geometry);
-    else add_pair(args, "-o", selected(r->output));
-    const gchar *audio = selected(r->audio);
-    if (!g_strcmp0(audio, "default")) add_arg(args, "-a");
-    else if (g_strcmp0(audio, "none")) g_ptr_array_add(args, g_strdup_printf("--audio=%s", audio));
-    add_pair(args, "-c", codec);
-    add_pair_owned(args, "-r", g_strdup_printf("%d", gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->fps))));
-    const CodecInfo *info = encoding_find(codec);
-    gint quantizer = encoding_quantizer(info, selected(r->quality),
-                                       gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->crf)));
-    gint bitrate = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->bitrate));
-    if (info->hardware) {
-        if (bitrate > 0) {
-            add_pair(args, "-p", "rc_mode=VBR");
-            add_pair_owned(args, "-p", g_strdup_printf("b=%dk", bitrate));
-        } else {
-            add_pair(args, "-p", "rc_mode=CQP");
-            add_pair_owned(args, "-p", g_strdup_printf("qp=%d", quantizer));
-        }
-    } else if (!g_strcmp0(codec, "libx264") || !g_strcmp0(codec, "libx265")) {
-        add_pair_owned(args, "-p", g_strdup_printf("crf=%d", quantizer));
-        add_pair_owned(args, "-p", g_strdup_printf("preset=%s", selected(r->preset)));
-    } else if (!g_strcmp0(codec, "libvpx-vp9")) {
-        /* Default VP9/AV1 settings encode far slower than real time; wf-recorder then queues
-         * frames in memory and Stop waits minutes while it drains them. */
-        add_pair_owned(args, "-p", g_strdup_printf("crf=%d", quantizer));
-        add_pair(args, "-p", "b=0");
-        add_pair(args, "-p", "deadline=realtime");
-        add_pair(args, "-p", "cpu-used=8");
-        add_pair(args, "-p", "row-mt=1");
-        add_pair(args, "-p", "threads=0");
-    } else if (!g_strcmp0(codec, "libaom-av1")) {
-        add_pair_owned(args, "-p", g_strdup_printf("crf=%d", quantizer));
-        add_pair(args, "-p", "b=0");
-        add_pair(args, "-p", "usage=realtime");
-        add_pair(args, "-p", "cpu-used=8");
-        add_pair(args, "-p", "row-mt=1");
-        add_pair(args, "-p", "threads=0");
-    }
-    const struct { GtkWidget *widget; const gchar *flag; } optional[] = {
-        {r->device, "-d"}, {r->pixel, "-x"}, {r->filter, "-F"}
-    };
-    for (guint i = 0; i < G_N_ELEMENTS(optional); i++) {
-        const gchar *value = gtk_editable_get_text(GTK_EDITABLE(optional[i].widget));
-        if (*value) add_pair(args, optional[i].flag, value);
-    }
-    /* Without -x, wf-recorder feeds VP9/AV1 4:4:4 RGB (gbrp), which encodes several times slower
-     * and plays in fewer players. */
-    if (!*gtk_editable_get_text(GTK_EDITABLE(r->pixel)) && !info->hardware)
-        add_pair(args, "-x", "yuv420p");
-    if (!append_params(args, gtk_editable_get_text(GTK_EDITABLE(r->params)), error)) {
-        g_ptr_array_free(args, TRUE);
-        return NULL;
-    }
-    if (gtk_check_button_get_active(GTK_CHECK_BUTTON(r->no_damage))) add_arg(args, "--no-damage");
-    if (gtk_check_button_get_active(GTK_CHECK_BUTTON(r->no_dmabuf))) add_arg(args, "--no-dmabuf");
-    g_ptr_array_add(args, NULL);
-    return args;
-}
-
-static void recording_finished(GObject *source, GAsyncResult *result, gpointer data) {
-    Recorder *r = data;
-    gchar *stdout_text = NULL, *stderr_text = NULL;
-    GError *error = NULL;
-    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                          &stdout_text, &stderr_text, &error);
-    g_clear_object(&r->recording);
-    recording_state(r, FALSE);
-    if (finish_discard(r)) goto done;
-    GStatBuf info;
-    gboolean saved = r->filename && g_stat(r->filename, &info) == 0 && info.st_size > 0;
-    reveal_saved_file(r, saved);
-    if (saved) {
-        gchar *message = g_strdup_printf("Saved: %s", r->filename);
-        set_status(r, message);
-        g_free(message);
-    } else {
-        const gchar *detail = error ? error->message : (stderr_text && *stderr_text ? stderr_text : "No video produced");
-        gchar *message = g_strdup_printf("Recording failed: %.240s", detail);
-        set_status(r, message);
-        g_free(message);
-    }
-done:
-    g_clear_error(&error);
-    g_free(stdout_text);
-    g_free(stderr_text);
-}
-
-static void begin_recording(Recorder *r);
-
-static void window_event(WindowCaptureState state, const gchar *error, gpointer data) {
+static void capture_event(CaptureState state, const gchar *error, gpointer data) {
     Recorder *r = data;
     r->selecting = FALSE;
-    if (state == WINDOW_CAPTURE_SELECTED) {
-        target_prepared(r);
+    if (state == CAPTURE_SELECTED) {
+        source_selected(r);
         return;
     }
-    if (state == WINDOW_CAPTURE_STARTED) {
+    if (state == CAPTURE_STARTED) {
         recording_state(r, TRUE);
-        gchar *message = g_strdup_printf("Recording selected window to %s", r->filename);
+        gchar *message = g_strdup_printf("Recording to %s", r->filename);
         set_status(r, message);
         g_free(message);
         return;
     }
-    r->window_capture = NULL;
+    if (state == CAPTURE_STOPPING) {
+        finalizing_state(r);
+        g_autofree gchar *message = g_strdup_printf("%s. Saving the recording…", error);
+        set_status(r, message);
+        return;
+    }
+    r->capture = NULL;
+    if (r->counting) countdown_state(r, FALSE);
     recording_state(r, FALSE);
     if (finish_discard(r)) return;
     GStatBuf info;
@@ -725,10 +525,10 @@ static void window_event(WindowCaptureState state, const gchar *error, gpointer 
         gchar *message = g_strdup_printf("Saved: %s", r->filename);
         set_status(r, message);
         g_free(message);
-    } else set_status(r, error ? error : "Window selection cancelled");
+    } else set_status(r, error ? error : "Selection cancelled");
 }
 
-static void launch_window_capture(Recorder *r) {
+static void launch_capture(Recorder *r) {
     const gchar *folder = gtk_editable_get_text(GTK_EDITABLE(r->folder));
     if (!*folder) {
         set_status(r, "Choose a save folder");
@@ -747,36 +547,15 @@ static void launch_window_capture(Recorder *r) {
     g_clear_pointer(&r->filename, g_free);
     r->filename = next_filename(folder, selected(r->format));
     r->selecting = TRUE;
-    set_status(r, "Choose a window in the niri portal…");
-    r->window_capture = window_capture_begin(GTK_WINDOW(r->window), r->filename,
+    set_status(r, r->mode == CAPTURE_WINDOW ? "Choose a window in the system picker…"
+                                            : "Choose a display in the system picker…");
+    r->capture = capture_begin(GTK_WINDOW(r->window), r->mode, r->filename,
         selected(r->format), selected(r->codec),
         gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->fps)),
         encoding_quantizer(encoding_find(selected(r->codec)), selected(r->quality),
             gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->crf))),
         gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(r->bitrate)),
-        selected(r->preset), selected(r->audio), window_event, r);
-}
-
-static void launch_recording(Recorder *r) {
-    GError *error = NULL;
-    GPtrArray *args = build_command(r, r->geometry, &error);
-    if (!args) goto failed;
-    r->recording = g_subprocess_newv((const gchar *const *)args->pdata,
-                                    G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-    g_ptr_array_free(args, TRUE);
-    if (!r->recording) goto failed;
-    recording_state(r, TRUE);
-    gchar *message = g_strdup_printf("Recording to %s", r->filename);
-    set_status(r, message);
-    g_free(message);
-    g_subprocess_communicate_utf8_async(r->recording, NULL, NULL, recording_finished, r);
-    return;
-failed:
-    recording_state(r, FALSE);
-    set_status(r, error ? error->message : "Could not start recording");
-    gtk_widget_set_sensitive(r->start, TRUE);
-    gtk_widget_set_sensitive(r->controls, TRUE);
-    g_clear_error(&error);
+        selected(r->preset), selected(r->audio), capture_event, r);
 }
 
 static void countdown_state(Recorder *r, gboolean active) {
@@ -806,18 +585,14 @@ static void start_now(Recorder *r) {
     stop_preview(r);
     show_preview_frame(r, NULL);
     gtk_label_set_text(GTK_LABEL(r->preview_placeholder), "Recording — preview paused");
-    if (!r->window_capture) {
-        launch_recording(r);
-        return;
-    }
-    window_capture_record(r->window_capture);
-    if (!r->window_capture) return;
-    /* Recording begins on the first window frame; until then Stop cancels. */
+    capture_record(r->capture);
+    if (!r->capture || capture_recording(r->capture)) return;
+    /* Recording begins on the first frame; until then Stop cancels. */
     gtk_widget_set_visible(r->start, FALSE);
     gtk_widget_set_visible(r->stop, TRUE);
     gtk_widget_set_sensitive(r->stop, TRUE);
     gtk_button_set_label(GTK_BUTTON(r->stop), "Cancel");
-    set_status(r, "Waiting for the selected window to appear on screen…");
+    set_status(r, "Waiting for the selected source to send a frame…");
 }
 
 static gboolean countdown_tick(gpointer data) {
@@ -832,7 +607,6 @@ static gboolean countdown_tick(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-/* Starts the selected target, after the optional countdown. Region geometry is in r->geometry. */
 static void begin_recording(Recorder *r) {
     if (!gtk_check_button_get_active(GTK_CHECK_BUTTON(r->countdown))) {
         start_now(r);
@@ -844,57 +618,6 @@ static void begin_recording(Recorder *r) {
     r->countdown_source = g_timeout_add_seconds(1, countdown_tick, r);
 }
 
-static void cancel_countdown(Recorder *r) {
-    countdown_state(r, FALSE);
-    if (r->window_capture) {
-        window_capture_stop(r->window_capture);
-        return;
-    }
-    recording_state(r, FALSE);
-    set_status(r, "Recording cancelled");
-    gtk_widget_set_sensitive(r->start, TRUE);
-    gtk_widget_set_sensitive(r->controls, TRUE);
-}
-
-static void region_selected(GObject *source, GAsyncResult *result, gpointer data) {
-    Recorder *r = data;
-    gchar *geometry = NULL, *stderr_text = NULL;
-    GError *error = NULL;
-    g_subprocess_communicate_utf8_finish(G_SUBPROCESS(source), result,
-                                          &geometry, &stderr_text, &error);
-    r->selecting = FALSE;
-    gtk_widget_set_opacity(r->window, 1.0);
-    if (!error && g_subprocess_get_successful(G_SUBPROCESS(source)) && geometry && *g_strstrip(geometry)) {
-        r->geometry = g_strdup(geometry);
-        target_prepared(r);
-    } else {
-        set_status(r, "Region selection cancelled");
-        gtk_widget_set_sensitive(r->start, TRUE);
-        gtk_widget_set_sensitive(r->controls, TRUE);
-    }
-    g_object_unref(source);
-    g_clear_error(&error);
-    g_free(geometry);
-    g_free(stderr_text);
-}
-
-static gboolean start_slurp(gpointer data) {
-    Recorder *r = data;
-    const gchar *argv[] = {"slurp", NULL};
-    GError *error = NULL;
-    GSubprocess *process = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE |
-                                            G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
-    if (!process) {
-        gtk_widget_set_opacity(r->window, 1.0);
-        r->selecting = FALSE;
-        set_status(r, error->message);
-        gtk_widget_set_sensitive(r->start, TRUE);
-        gtk_widget_set_sensitive(r->controls, TRUE);
-        g_clear_error(&error);
-    } else g_subprocess_communicate_utf8_async(process, NULL, NULL, region_selected, r);
-    return G_SOURCE_REMOVE;
-}
-
 static void start_clicked(GtkButton *button, gpointer data) {
     Recorder *r = data;
     (void)button;
@@ -903,7 +626,7 @@ static void start_clicked(GtkButton *button, gpointer data) {
         begin_recording(r);
         return;
     }
-    if (r->recording || r->window_capture || r->selecting || r->counting) return;
+    if (r->capture || r->selecting || r->counting) return;
     if (!*selected(r->codec)) {
         set_status(r, "No encoder is available for this format and capture mode");
         return;
@@ -912,14 +635,7 @@ static void start_clicked(GtkButton *button, gpointer data) {
     gtk_widget_set_sensitive(r->start, FALSE);
     gtk_widget_set_sensitive(r->controls, FALSE);
     reveal_saved_file(r, FALSE);
-    if (!g_strcmp0(r->capture_mode, "window")) launch_window_capture(r);
-    else if (!g_strcmp0(r->capture_mode, "region")) {
-        r->selecting = TRUE;
-        set_status(r, "Select a region…");
-        /* Keep the Wayland surface mapped so the compositor preserves its position. */
-        gtk_widget_set_opacity(r->window, 0.0);
-        g_timeout_add(180, start_slurp, r);
-    } else target_prepared(r);
+    launch_capture(r);
 }
 
 /* Stop pressed: the capture is over, so freeze the live view while the encoder finishes. */
@@ -942,34 +658,21 @@ static void finalizing_state(Recorder *r) {
 static void stop_clicked(GtkButton *button, gpointer data) {
     Recorder *r = data;
     (void)button;
-    if (r->finalizing) return;
-    if (r->counting || r->prepared) cancel_countdown(r);
-    else if (r->window_capture && !r->selecting && !window_capture_recording(r->window_capture))
-        window_capture_stop(r->window_capture);
-    else if (r->recording) {
-        finalizing_state(r);
-        g_subprocess_send_signal(r->recording, SIGINT);
-    } else if (r->window_capture && !r->selecting) {
-        finalizing_state(r);
-        window_capture_stop(r->window_capture);
-    }
+    if (r->finalizing || !r->capture || r->selecting) return;
+    if (capture_recording(r->capture)) finalizing_state(r);
+    capture_stop(r->capture);
 }
 
 /* Aborts recording or saving at once and deletes the partial file. */
 static void discard_clicked(GtkButton *button, gpointer data) {
     Recorder *r = data;
     (void)button;
-    if (r->counting) {
-        cancel_countdown(r);
-        return;
-    }
-    if (!r->recording && !r->window_capture) return;
+    if (!capture_recording(r->capture)) return;
     r->discarding = TRUE;
     gtk_widget_set_sensitive(r->discard, FALSE);
     gtk_widget_set_sensitive(r->stop, FALSE);
     set_status(r, "Discarding…");
-    if (r->recording) g_subprocess_force_exit(r->recording);
-    else window_capture_cancel(r->window_capture);
+    capture_cancel(r->capture);
 }
 
 static gboolean shortcut_pressed(GtkEventControllerKey *controller, guint keyval,
@@ -979,16 +682,15 @@ static gboolean shortcut_pressed(GtkEventControllerKey *controller, guint keyval
     (void)keycode;
     if (keyval != GDK_KEY_r && keyval != GDK_KEY_R) return FALSE;
     if (!(state & GDK_CONTROL_MASK)) return FALSE;
-    if (state & GDK_SHIFT_MASK) {
-        if (r->prepared || r->counting || r->recording || (r->window_capture && !r->selecting)) stop_clicked(NULL, r);
-    } else if (r->prepared || (!r->recording && !r->window_capture && !r->selecting && !r->counting)) start_clicked(NULL, r);
+    if (state & GDK_SHIFT_MASK) stop_clicked(NULL, r);
+    else start_clicked(NULL, r);
     return TRUE;
 }
 
 static gboolean close_requested(GtkWindow *window, gpointer data) {
     Recorder *r = data;
     (void)window;
-    if (!r->prepared && !r->recording && !r->window_capture && !r->selecting && !r->counting) {
+    if (!r->capture && !r->selecting) {
         save_settings(r);
         return FALSE;
     }
@@ -1021,27 +723,23 @@ static void format_changed(GtkComboBox *widget, gpointer data) {
     gchar *previous = g_strdup(selected(r->codec));
     gsize count = 0;
     const CodecInfo *codecs = encoding_codecs(&count);
-    gboolean window = !g_strcmp0(r->capture_mode, "window");
     gtk_combo_box_text_remove_all(GTK_COMBO_BOX_TEXT(r->codec));
     for (gsize i = 0; i < count; i++)
-        if (encoding_allowed(format, codecs[i].id) && encoding_available(&codecs[i], window))
+        if (encoding_allowed(format, codecs[i].id) && encoding_available(&codecs[i]))
             gtk_combo_box_text_append(GTK_COMBO_BOX_TEXT(r->codec), codecs[i].id, codecs[i].label);
-    if (encoding_allowed(format, previous) && encoding_available(encoding_find(previous), window))
+    if (encoding_allowed(format, previous) && encoding_available(encoding_find(previous)))
         gtk_combo_box_set_active_id(GTK_COMBO_BOX(r->codec), previous);
     else gtk_combo_box_set_active(GTK_COMBO_BOX(r->codec), 0);
     g_free(previous);
 }
 
 static void capture_changed(Recorder *r) {
-    gboolean window = !g_strcmp0(r->capture_mode, "window");
-    gtk_widget_set_sensitive(r->output, !g_strcmp0(r->capture_mode, "output"));
-    gtk_widget_set_sensitive(r->device, !window);
-    gtk_widget_set_sensitive(r->pixel, !window);
-    gtk_widget_set_sensitive(r->filter, !window);
-    gtk_widget_set_sensitive(r->params, !window);
-    gtk_widget_set_sensitive(r->no_damage, !window);
-    gtk_widget_set_sensitive(r->no_dmabuf, !window);
-    format_changed(NULL, r);
+    const gchar *hints[] = {
+        [CAPTURE_REGION] = "Choose a display, then drag to select a region. Drag a corner to resize.",
+        [CAPTURE_WINDOW] = "Choose a window to follow as it moves or changes size.",
+        [CAPTURE_DISPLAY] = "Choose a display to record everything visible on it."
+    };
+    gtk_label_set_text(GTK_LABEL(r->mode_hint), hints[r->mode]);
 }
 
 static void folder_chosen(GObject *source, GAsyncResult *result, gpointer data) {
@@ -1107,7 +805,7 @@ static void open_folder_clicked(GtkButton *button, gpointer data) {
 static void capture_toggled(GtkToggleButton *button, gpointer data) {
     Recorder *r = data;
     if (!gtk_toggle_button_get_active(button)) return;
-    r->capture_mode = g_object_get_data(G_OBJECT(button), "capture-mode");
+    r->mode = GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(button), "capture-mode"));
     capture_changed(r);
 }
 
@@ -1209,7 +907,7 @@ static void capture_tiles(Recorder *r, GtkWidget *parent) {
     for (guint i = 0; i < G_N_ELEMENTS(capture_modes); i++) {
         GtkWidget *button = gtk_toggle_button_new();
         gtk_widget_add_css_class(button, "capture-tile");
-        g_object_set_data(G_OBJECT(button), "capture-mode", (gpointer)capture_modes[i].id);
+        g_object_set_data(G_OBJECT(button), "capture-mode", GUINT_TO_POINTER(i));
         GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
         GtkWidget *icon = gtk_image_new_from_icon_name(capture_modes[i].icon);
         gtk_image_set_pixel_size(GTK_IMAGE(icon), 28);
@@ -1220,7 +918,7 @@ static void capture_tiles(Recorder *r, GtkWidget *parent) {
         r->capture_buttons[i] = button;
         gtk_box_append(GTK_BOX(tiles), button);
     }
-    r->capture_mode = capture_modes[0].id;
+    r->mode = CAPTURE_REGION;
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(r->capture_buttons[0]), TRUE);
 }
 
@@ -1232,7 +930,7 @@ static void activated(GtkApplication *app, gpointer data) {
     }
     install_style();
     r->window = gtk_application_window_new(app);
-    gtk_window_set_title(GTK_WINDOW(r->window), "Screen Recorder");
+    gtk_window_set_title(GTK_WINDOW(r->window), "Waytake");
     gtk_window_set_default_size(GTK_WINDOW(r->window), 540, 680);
     g_signal_connect(r->window, "close-request", G_CALLBACK(close_requested), r);
     GtkEventController *shortcuts = gtk_event_controller_key_new();
@@ -1264,19 +962,23 @@ static void activated(GtkApplication *app, gpointer data) {
     gtk_widget_set_margin_start(outer, 18);
     gtk_widget_set_margin_end(outer, 18);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), outer);
-    GtkWidget *title = gtk_label_new("Screen recorder");
+    GtkWidget *title = gtk_label_new("Waytake");
     gtk_label_set_xalign(GTK_LABEL(title), 0);
     gtk_widget_add_css_class(title, "recorder-title");
     gtk_box_append(GTK_BOX(outer), title);
     last_recording_card(r, outer);
     GtkWidget *capture_group = section(outer, "Capture");
     capture_tiles(r, capture_group);
-    r->output = output_combo();
-    gtk_box_append(GTK_BOX(capture_group), option_row("Display", r->output));
+    r->mode_hint = gtk_label_new(NULL);
+    gtk_label_set_wrap(GTK_LABEL(r->mode_hint), TRUE);
+    gtk_label_set_xalign(GTK_LABEL(r->mode_hint), 0);
+    gtk_widget_add_css_class(r->mode_hint, "dim-label");
+    gtk_box_append(GTK_BOX(capture_group), r->mode_hint);
     r->countdown = gtk_check_button_new_with_label("Count down 3 seconds before recording");
     gtk_box_append(GTK_BOX(capture_group), r->countdown);
     GtkWidget *video_group = section(outer, "Video");
-    r->audio = audio_combo();
+    const gchar *const sources[][2] = {{"none", "None"}, {"default", "Default source"}};
+    r->audio = combo(sources, G_N_ELEMENTS(sources));
     const gchar *const formats[][2] = {{"mp4", "MP4"}, {"mkv", "Matroska"}, {"webm", "WebM"}};
     r->format = combo(formats, G_N_ELEMENTS(formats));
     gtk_box_append(GTK_BOX(video_group), option_row("Format", r->format));
@@ -1330,26 +1032,11 @@ static void activated(GtkApplication *app, gpointer data) {
     gtk_box_append(GTK_BOX(advanced_box), option_row("Custom quality value", r->crf));
     gtk_box_append(GTK_BOX(advanced_box), option_row("Hardware bitrate (kb/s)", r->bitrate));
     gtk_box_append(GTK_BOX(advanced_box), option_row("Encoding preset", r->preset));
-    r->device = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(r->device), "/dev/dri/renderD128");
-    gtk_box_append(GTK_BOX(advanced_box), option_row("Encoder device", r->device));
-    r->pixel = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(r->pixel), "Optional pixel format");
-    gtk_box_append(GTK_BOX(advanced_box), option_row("Pixel format", r->pixel));
-    r->filter = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(r->filter), "Optional FFmpeg filter");
-    gtk_box_append(GTK_BOX(advanced_box), option_row("Video filter", r->filter));
-    r->params = gtk_entry_new();
-    gtk_entry_set_placeholder_text(GTK_ENTRY(r->params), "key=value; key=value");
-    gtk_box_append(GTK_BOX(advanced_box), option_row("Extra codec parameters", r->params));
-    r->no_damage = gtk_check_button_new_with_label("Record unchanged frames (--no-damage)");
-    gtk_box_append(GTK_BOX(advanced_box), r->no_damage);
-    r->no_dmabuf = gtk_check_button_new_with_label("Disable DMA-BUF copying (--no-dmabuf)");
-    gtk_box_append(GTK_BOX(advanced_box), r->no_dmabuf);
     for (guint i = 0; i < G_N_ELEMENTS(capture_modes); i++)
         g_signal_connect(r->capture_buttons[i], "toggled", G_CALLBACK(capture_toggled), r);
     capture_changed(r);
     load_settings(r);
+    load_audio_sources(r->audio);
 
     GtkWidget *footer = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
     gtk_widget_add_css_class(footer, "recorder-footer");
@@ -1395,9 +1082,10 @@ static void activated(GtkApplication *app, gpointer data) {
 }
 
 int main(int argc, char **argv) {
+    g_set_application_name("Waytake");
     gst_init(&argc, &argv);
     Recorder recorder = {0};
-    GtkApplication *app = gtk_application_new("local.wf_recorder_control", G_APPLICATION_DEFAULT_FLAGS);
+    GtkApplication *app = gtk_application_new(WAYTAKE_APP_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "activate", G_CALLBACK(activated), &recorder);
     int status = g_application_run(G_APPLICATION(app), argc, argv);
     g_clear_pointer(&recorder.filename, g_free);

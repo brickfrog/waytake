@@ -1,7 +1,6 @@
 #include "encoding.h"
 
 #include <gst/gst.h>
-#include <libavcodec/avcodec.h>
 
 static const CodecInfo codecs[] = {
     {"libx264", "H.264 software", "x264enc", FORMAT_MP4 | FORMAT_MKV, 18, 23, 28, FALSE},
@@ -35,9 +34,8 @@ gboolean encoding_allowed(const gchar *format, const gchar *codec) {
     return info && (info->formats & format_mask(format));
 }
 
-gboolean encoding_available(const CodecInfo *codec, gboolean window_mode) {
+gboolean encoding_available(const CodecInfo *codec) {
     if (!codec) return FALSE;
-    if (!window_mode) return avcodec_find_encoder_by_name(codec->id) != NULL;
     GstElementFactory *factory = gst_element_factory_find(codec->gst_encoder);
     if (!factory) return FALSE;
     gst_object_unref(factory);

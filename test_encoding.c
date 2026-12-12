@@ -29,8 +29,8 @@ static void test_quality_mapping(void) {
 static void test_available_encoder(void) {
     const CodecInfo *codec = encoding_find("libx264");
     g_assert_nonnull(codec);
-    g_assert_true(encoding_available(codec, FALSE));
-    g_assert_true(encoding_available(codec, TRUE));
+    g_assert_false(encoding_available(NULL));
+    g_assert_true(encoding_available(codec));
 }
 
 int main(int argc, char **argv) {

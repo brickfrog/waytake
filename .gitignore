@@ -1,6 +1,7 @@
-/wf-recorder-control
+/waytake
 /test-encoding
-/test-window-capture
+/test-capture
+/test-screen-capture
 /.smoke/
 *.mp4
 *.mkv

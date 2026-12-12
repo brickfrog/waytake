@@ -30,10 +30,15 @@ struct PortalPipeWire {
     gchar *failure;
     gint frames_pushed;
     gint frames_seen;
-    gint active;
-    guint heartbeat;
+    gboolean active;
+    guint heartbeat, heartbeat_ms;
     GMutex frame_lock;
-    GstBuffer *last_frame;
+    GBytes *last_frame;
+    GdkTexture *preview;
+    guint preview_frame;
+    gboolean finished, frozen;
+    GdkRectangle crop;
+    guint display_width, display_height;
     guint frame_width, frame_height;
     gboolean frame_alpha;
     gint64 last_push_us;
@@ -48,7 +53,8 @@ static void fail_source(PortalPipeWire *source, const gchar *message) {
 
 static void state_changed(void *data, enum pw_stream_state old,
                           enum pw_stream_state state, const char *error) {
-    (void)old;
+    if (state == PW_STREAM_STATE_UNCONNECTED && old != PW_STREAM_STATE_UNCONNECTED)
+        fail_source(data, "Capture stream disconnected");
     if (state == PW_STREAM_STATE_ERROR)
         fail_source(data, error ? error : "PipeWire stream failed");
 }
@@ -65,26 +71,102 @@ static void format_changed(void *data, uint32_t id, const struct spa_pod *param)
     PortalPipeWire *source = data;
     if (id != SPA_PARAM_Format || !param) return;
     if (spa_format_video_raw_parse(param, &source->video) < 0) {
-        fail_source(source, "Could not read selected-window video format");
+        fail_source(source, "Could not read capture video format");
         return;
     }
     const gchar *format = gst_format(source->video.format);
-    if (!format || !source->video.size.width || !source->video.size.height) {
-        fail_source(source, "Unsupported selected-window video format");
+    if (!format || !source->video.size.width || !source->video.size.height ||
+        source->video.size.width > 8192 || source->video.size.height > 8192) {
+        fail_source(source, "Unsupported capture video format");
         return;
     }
-    GstCaps *caps = gst_caps_new_simple("video/x-raw",
-        "format", G_TYPE_STRING, format,
-        "width", G_TYPE_INT, (gint)source->video.size.width,
-        "height", G_TYPE_INT, (gint)source->video.size.height,
-        "framerate", GST_TYPE_FRACTION, 0, 1, NULL);
-    gst_app_src_set_caps(GST_APP_SRC(source->appsrc), caps);
-    gst_caps_unref(caps);
+}
+
+/* Serialize caps and frame delivery with the main thread's keepalive and Stop.
+ * appsrc is non-blocking. A new header gets a fresh timestamp on each push,
+ * while the preview and repeated frames share the same immutable pixels. */
+static void push_frame_locked(PortalPipeWire *source) {
+    if (!source->last_frame) return;
+    GstBuffer *buffer = gst_buffer_new_wrapped_bytes(source->last_frame);
+    if (gst_app_src_push_buffer(GST_APP_SRC(source->appsrc), buffer) == GST_FLOW_OK) {
+        source->last_push_us = g_get_monotonic_time();
+        g_atomic_int_inc(&source->frames_pushed);
+    }
+}
+
+/* Copy only the chosen rows and columns out of the producer's buffer. The
+ * preview, encoder and keepalive all share this same tightly packed image. */
+static void copy_frame_locked(PortalPipeWire *source, const guint8 *pixels, guint stride,
+                              GdkRectangle area, gboolean alpha) {
+    guint width = area.width, height = area.height;
+    gsize row = (gsize)width * 4;
+    const guint8 *from = pixels + (gsize)area.y * stride + (gsize)area.x * 4;
+    guint8 *copy = g_malloc_n(row, height);
+    if (stride == row) memcpy(copy, from, row * height);
+    else for (guint y = 0; y < height; y++)
+        memcpy(copy + y * row, from + (gsize)y * stride, row);
+
+    if (width != source->frame_width || height != source->frame_height || alpha != source->frame_alpha) {
+        GstCaps *caps = gst_caps_new_simple("video/x-raw",
+            "format", G_TYPE_STRING, alpha ? "BGRA" : "BGRx",
+            "width", G_TYPE_INT, (gint)width, "height", G_TYPE_INT, (gint)height,
+            "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1,
+            "framerate", GST_TYPE_FRACTION, 0, 1, NULL);
+        gst_app_src_set_caps(GST_APP_SRC(source->appsrc), caps);
+        gst_caps_unref(caps);
+        source->frame_width = width;
+        source->frame_height = height;
+        source->frame_alpha = alpha;
+    }
+    g_clear_pointer(&source->last_frame, g_bytes_unref);
+    source->last_frame = g_bytes_new_take(copy, row * height);
+    if (source->active) push_frame_locked(source);
+}
+
+static void publish_frame(PortalPipeWire *source, const guint8 *pixels, guint stride) {
+    guint width = source->video.size.width, height = source->video.size.height;
+    g_mutex_lock(&source->frame_lock);
+    if ((source->frozen && (source->frame_width != width || source->frame_height != height)) ||
+        (source->crop.width && (source->display_width != width || source->display_height != height))) {
+        /* A changed layout must never turn a region capture into a full display. */
+        fail_source(source, "Display size changed. Select the region again");
+    } else if (!source->finished && !source->frozen && !g_atomic_int_get(&source->failed)) {
+        GdkRectangle area = source->crop.width ? source->crop : (GdkRectangle){0, 0, width, height};
+        copy_frame_locked(source, pixels, stride, area, source->video.format == SPA_VIDEO_FORMAT_BGRA);
+        g_atomic_int_inc(&source->frames_seen);
+    }
+    g_mutex_unlock(&source->frame_lock);
+}
+
+gboolean portal_pipewire_set_region(PortalPipeWire *source, const GdkRectangle *area) {
+    g_mutex_lock(&source->frame_lock);
+    gboolean valid = source->frozen && !source->active && !source->finished && !g_atomic_int_get(&source->failed) &&
+        area->x >= 0 && area->y >= 0 && area->width >= 2 && area->height >= 2 &&
+        (gint64)area->x + area->width <= source->frame_width &&
+        (gint64)area->y + area->height <= source->frame_height;
+    if (valid) {
+        source->display_width = source->frame_width;
+        source->display_height = source->frame_height;
+        source->crop = *area;
+        /* A static display may never send a second frame. Seed the preview
+         * with the selected part of the frozen frame, never the entire screen. */
+        copy_frame_locked(source, g_bytes_get_data(source->last_frame, NULL),
+                          source->display_width * 4, *area, source->frame_alpha);
+        g_clear_object(&source->preview);
+        source->frozen = FALSE;
+    }
+    g_mutex_unlock(&source->frame_lock);
+    return valid;
 }
 
 static void process_frame(void *data) {
     PortalPipeWire *source = data;
-    struct pw_buffer *frame = pw_stream_dequeue_buffer(source->stream);
+    struct pw_buffer *frame = NULL, *next;
+    /* After a stall, only map and copy the newest available frame. */
+    while ((next = pw_stream_dequeue_buffer(source->stream))) {
+        if (frame) pw_stream_queue_buffer(source->stream, frame);
+        frame = next;
+    }
     if (!frame) return;
     struct spa_buffer *buffer = frame->buffer;
     guint width = source->video.size.width, height = source->video.size.height;
@@ -104,7 +186,7 @@ static void process_frame(void *data) {
                                        plane->fd, plane->mapoffset) : MAP_FAILED;
             if (mapping == MAP_FAILED) {
                 mapping = NULL;
-                fail_source(source, "Could not map selected-window video buffer");
+                fail_source(source, "Could not map capture video buffer");
             } else {
                 pixels = mapping;
                 if (plane->type == SPA_DATA_DmaBuf) {
@@ -115,27 +197,7 @@ static void process_frame(void *data) {
         }
         if (pixels && chunk && stride >= row &&
             (guint64)chunk->offset + (guint64)stride * (height - 1) + row <= available) {
-            GstBuffer *out = gst_buffer_new_allocate(NULL, (gsize)row * height, NULL);
-            GstMapInfo map;
-            if (gst_buffer_map(out, &map, GST_MAP_WRITE)) {
-                const guint8 *from = pixels + chunk->offset;
-                for (guint y = 0; y < height; y++)
-                    memcpy(map.data + (gsize)y * row, from + (gsize)y * stride, row);
-                gst_buffer_unmap(out, &map);
-                gboolean active = g_atomic_int_get(&source->active);
-                g_mutex_lock(&source->frame_lock);
-                gst_clear_buffer(&source->last_frame);
-                source->last_frame = gst_buffer_ref(out);
-                source->frame_width = width;
-                source->frame_height = height;
-                source->frame_alpha = source->video.format == SPA_VIDEO_FORMAT_BGRA;
-                if (active) source->last_push_us = g_get_monotonic_time();
-                g_mutex_unlock(&source->frame_lock);
-                g_atomic_int_inc(&source->frames_seen);
-                if (!active) gst_buffer_unref(out);
-                else if (gst_app_src_push_buffer(GST_APP_SRC(source->appsrc), out) == GST_FLOW_OK)
-                    g_atomic_int_inc(&source->frames_pushed);
-            } else gst_buffer_unref(out);
+            publish_frame(source, pixels + chunk->offset, stride);
         }
         if (mapping) {
             if (plane->type == SPA_DATA_DmaBuf) {
@@ -164,7 +226,7 @@ PortalPipeWire *portal_pipewire_new(int fd, guint node, GstElement *appsrc, GErr
     PortalPipeWire *source = g_new0(PortalPipeWire, 1);
     g_mutex_init(&source->frame_lock);
     source->appsrc = gst_object_ref(appsrc);
-    source->loop = pw_thread_loop_new("wf-recorder-window", NULL);
+    source->loop = pw_thread_loop_new("waytake-capture", NULL);
     if (!source->loop || pw_thread_loop_start(source->loop) < 0) goto failed;
     pw_thread_loop_lock(source->loop);
     source->context = pw_context_new(pw_thread_loop_get_loop(source->loop), NULL, 0);
@@ -173,7 +235,7 @@ PortalPipeWire *portal_pipewire_new(int fd, guint node, GstElement *appsrc, GErr
     if (owned_fd < 0) goto unlock_failed;
     source->core = pw_context_connect_fd(source->context, owned_fd, NULL, 0);
     if (!source->core) goto unlock_failed; // PipeWire closes owned_fd on error.
-    source->stream = pw_stream_new(source->core, "wf-recorder-control",
+    source->stream = pw_stream_new(source->core, "Waytake",
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Video", PW_KEY_MEDIA_CATEGORY, "Capture",
                           PW_KEY_MEDIA_ROLE, "Screen", NULL));
     if (!source->stream) goto unlock_failed;
@@ -181,7 +243,7 @@ PortalPipeWire *portal_pipewire_new(int fd, guint node, GstElement *appsrc, GErr
 
     guint8 bytes[4096];
     struct spa_pod_builder builder = SPA_POD_BUILDER_INIT(bytes, sizeof(bytes));
-    const struct spa_pod *params[4];
+    const struct spa_pod *params[6];
     struct spa_rectangle preferred = SPA_RECTANGLE(1920, 1080);
     struct spa_rectangle minimum = SPA_RECTANGLE(1, 1);
     struct spa_rectangle maximum = SPA_RECTANGLE(8192, 8192);
@@ -200,12 +262,21 @@ PortalPipeWire *portal_pipewire_new(int fd, guint node, GstElement *appsrc, GErr
                 SPA_FORMAT_VIDEO_modifier, SPA_POD_Long(modifiers[i]),
                 SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferred, &minimum, &maximum),
                 SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &rate, &maximum_rate));
+    /* Producers using shared memory advertise raw video without a modifier. */
+    for (guint i = 0; i < G_N_ELEMENTS(formats); i++)
+        params[count++] = spa_pod_builder_add_object(&builder,
+            SPA_TYPE_OBJECT_Format, SPA_PARAM_EnumFormat,
+            SPA_FORMAT_mediaType, SPA_POD_Id(SPA_MEDIA_TYPE_video),
+            SPA_FORMAT_mediaSubtype, SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+            SPA_FORMAT_VIDEO_format, SPA_POD_Id(formats[i]),
+            SPA_FORMAT_VIDEO_size, SPA_POD_CHOICE_RANGE_Rectangle(&preferred, &minimum, &maximum),
+            SPA_FORMAT_VIDEO_framerate, SPA_POD_CHOICE_RANGE_Fraction(&rate, &rate, &maximum_rate));
     int result = pw_stream_connect(source->stream, PW_DIRECTION_INPUT, node,
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, count);
     pw_thread_loop_unlock(source->loop);
     if (result < 0) {
         g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                    "Cannot connect selected-window stream: %s", spa_strerror(result));
+                    "Cannot connect capture stream: %s", spa_strerror(result));
         portal_pipewire_free(source);
         return NULL;
     }
@@ -214,7 +285,7 @@ unlock_failed:
     pw_thread_loop_unlock(source->loop);
 failed:
     g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED,
-                        "Could not start PipeWire window stream");
+                        "Could not start PipeWire video stream");
     portal_pipewire_free(source);
     return NULL;
 }
@@ -231,44 +302,45 @@ guint portal_pipewire_frames_seen(PortalPipeWire *source) {
     return source ? (guint)g_atomic_int_get(&source->frames_seen) : 0;
 }
 
-/* Pushes a copy of the newest frame. With do-timestamp, appsrc stamps it with the current time. */
-static void push_last_frame(PortalPipeWire *source, gboolean only_if_stale) {
-    gint64 now = g_get_monotonic_time();
-    g_mutex_lock(&source->frame_lock);
-    GstBuffer *last = NULL;
-    if (source->last_frame && (!only_if_stale || now - source->last_push_us >= KEEPALIVE_MS * 1000)) {
-        last = gst_buffer_copy(source->last_frame);
-        source->last_push_us = now;
-    }
-    g_mutex_unlock(&source->frame_lock);
-    if (!last) return;
-    GST_BUFFER_PTS(last) = GST_CLOCK_TIME_NONE;
-    GST_BUFFER_DTS(last) = GST_CLOCK_TIME_NONE;
-    GST_BUFFER_DURATION(last) = GST_CLOCK_TIME_NONE;
-    if (gst_app_src_push_buffer(GST_APP_SRC(source->appsrc), last) == GST_FLOW_OK)
-        g_atomic_int_inc(&source->frames_pushed);
-}
-
 static gboolean keepalive(gpointer data) {
-    push_last_frame(data, TRUE);
+    PortalPipeWire *source = data;
+    g_mutex_lock(&source->frame_lock);
+    if (g_get_monotonic_time() - source->last_push_us >= source->heartbeat_ms * 1000)
+        push_frame_locked(source);
+    g_mutex_unlock(&source->frame_lock);
     return G_SOURCE_CONTINUE;
 }
 
-void portal_pipewire_activate(PortalPipeWire *source) {
-    if (!source || g_atomic_int_get(&source->active)) return;
-    g_atomic_int_set(&source->active, TRUE);
-    push_last_frame(source, FALSE);
-    source->heartbeat = g_timeout_add(KEEPALIVE_MS, keepalive, source);
+void portal_pipewire_size(PortalPipeWire *source, guint *width, guint *height) {
+    g_mutex_lock(&source->frame_lock);
+    *width = source->frame_width;
+    *height = source->frame_height;
+    g_mutex_unlock(&source->frame_lock);
+}
+
+void portal_pipewire_activate(PortalPipeWire *source, guint fps) {
+    if (!source || source->active || source->finished) return;
+    g_clear_object(&source->preview);
+    g_mutex_lock(&source->frame_lock);
+    source->active = TRUE;
+    push_frame_locked(source);
+    g_mutex_unlock(&source->frame_lock);
+    /* Keep videorate bursts below the eight-frame queue even at high FPS. */
+    source->heartbeat_ms = MIN(KEEPALIVE_MS, 4000 / fps);
+    source->heartbeat = g_timeout_add(source->heartbeat_ms, keepalive, source);
 }
 
 void portal_pipewire_finish_frame(PortalPipeWire *source) {
-    if (!source) return;
-    g_atomic_int_set(&source->active, FALSE);
+    if (!source || !source->active) return;
     if (source->heartbeat) {
         g_source_remove(source->heartbeat);
         source->heartbeat = 0;
     }
-    push_last_frame(source, FALSE);
+    g_mutex_lock(&source->frame_lock);
+    source->active = FALSE;
+    source->finished = TRUE;
+    push_frame_locked(source);
+    g_mutex_unlock(&source->frame_lock);
 }
 
 void portal_pipewire_free(PortalPipeWire *source) {
@@ -280,25 +352,25 @@ void portal_pipewire_free(PortalPipeWire *source) {
     if (source->context) pw_context_destroy(source->context);
     if (source->loop) pw_thread_loop_destroy(source->loop);
     if (source->appsrc) gst_object_unref(source->appsrc);
-    gst_clear_buffer(&source->last_frame);
+    g_clear_object(&source->preview);
+    g_clear_pointer(&source->last_frame, g_bytes_unref);
     g_mutex_clear(&source->frame_lock);
     g_free(source->failure);
     g_free(source);
 }
 
-GdkTexture *portal_pipewire_preview(PortalPipeWire *source) {
-    if (!source || g_atomic_int_get(&source->active)) return NULL;
+GdkTexture *portal_pipewire_preview(PortalPipeWire *source, gboolean freeze) {
+    if (!source || source->active || source->finished) return NULL;
     g_mutex_lock(&source->frame_lock);
-    GdkTexture *texture = NULL;
-    GstMapInfo map;
-    if (source->last_frame && gst_buffer_map(source->last_frame, &map, GST_MAP_READ)) {
-        GBytes *bytes = g_bytes_new(map.data, map.size);
-        texture = gdk_memory_texture_new(source->frame_width, source->frame_height,
+    if (freeze && source->last_frame) source->frozen = TRUE;
+    guint frame = portal_pipewire_frames_seen(source);
+    if (source->last_frame && (!source->preview || frame != source->preview_frame)) {
+        g_clear_object(&source->preview);
+        source->preview = gdk_memory_texture_new(source->frame_width, source->frame_height,
             source->frame_alpha ? GDK_MEMORY_B8G8R8A8 : GDK_MEMORY_B8G8R8X8,
-            bytes, (gsize)source->frame_width * 4);
-        g_bytes_unref(bytes);
-        gst_buffer_unmap(source->last_frame, &map);
+            source->last_frame, (gsize)source->frame_width * 4);
+        source->preview_frame = frame;
     }
     g_mutex_unlock(&source->frame_lock);
-    return texture;
+    return source->preview ? g_object_ref(source->preview) : NULL;
 }
